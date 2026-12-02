@@ -72,14 +72,14 @@ ALIAS & TITLE CUSTOMIZATION:
   For custom Plot titles use: {gaia_id}, {alias}, {display_name}
     - gaia_id: Gaia ID for the star
     - alias: alias name for the star (blank if N/A)
-    - display_name: alias if available, otherwise "Gaia DR3 XXXXXXXXXXXXXXXXXXX"
+    - display_name: alias if available, otherwise "Gaia DR4 XXXXXXXXXXXXXXXXXXX"
     Examples:
       --title-template "LC for {display_name}"
-      --title-template "Gaia DR3 {gaia_id} ({alias})"
+      --title-template "Gaia DR4 {gaia_id} ({alias})"
       --title-template "{alias} Lightcurve"
 
 EXAMPLE USAGE:
-    # Fetch everything that is publicly available for Gaia DR3 XXXXXXXXXXXXXXXXXXX
+    # Fetch everything that is publicly available for Gaia DR4 XXXXXXXXXXXXXXXXXXX
     lightcurvequery XXXXXXXXXXXXXXXXXXX
 
     # Same, but provide coordinates (deg) instead of an ID
@@ -245,18 +245,26 @@ def load_gaia_ids_from_file(path) -> List[Tuple[str, Optional[str]]]:
 
 def query_gaia_by_coordinates(coord: SkyCoord) -> str:
     from astropy import units as u
-    from .resolve import resolve_source_id
+    from .resolve import GAIA_SOURCE_TABLE, resolve_source_id
 
     Gaia = get_gaia()
     if Gaia is not None:
-        job = Gaia.cone_search_async(coord, radius=5*u.arcsec)
-        res = job.get_results()
-        if len(res) == 0:
-            print_error("No Gaia source within 5\".")
-            sys.exit(1)
-        return str(res[0]["SOURCE_ID"])
+        try:
+            # astroquery still defaults to gaiadr3.gaia_source
+            job = Gaia.cone_search_async(coord, radius=5*u.arcsec,
+                                         table_name=GAIA_SOURCE_TABLE)
+            res = job.get_results()
+        except Exception as exc:                               # noqa: BLE001
+            print_warning(f"astroquery Gaia cone search failed ({exc}) - "
+                          "retrying via the Gaia archive TAP endpoint.")
+        else:
+            if len(res) == 0:
+                print_error("No Gaia source within 5\".")
+                sys.exit(1)
+            col = "source_id" if "source_id" in res.colnames else "SOURCE_ID"
+            return str(res[0][col])
 
-    # astroquery.gaia unavailable – talk to the archive's TAP endpoint directly
+    # astroquery.gaia unavailable or failed: talk to the archive's TAP endpoint directly
     try:
         gid = resolve_source_id(coord, radius_arcsec=5.0)
     except Exception as exc:                                   # noqa: BLE001

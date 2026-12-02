@@ -5,12 +5,12 @@ from typing import Optional
 class TitleTemplate:
     """Manages plot titles with template variable substitution."""
     
-    DEFAULT_PHOTOMETRY = "Lightcurve for Gaia DR3 {gaia_id}"
-    DEFAULT_PERIODOGRAM = "Periodograms for Gaia DR3 {gaia_id}"
-    DEFAULT_RV = "Radial Velocity for Gaia DR3 {gaia_id}"
+    DEFAULT_PHOTOMETRY = "Lightcurve for Gaia DR4 {gaia_id}"
+    DEFAULT_PERIODOGRAM = "Periodograms for Gaia DR4 {gaia_id}"
+    DEFAULT_RV = "Radial Velocity for Gaia DR4 {gaia_id}"
     
     AVAILABLE_VARIABLES = {
-        'gaia_id': 'Gaia DR3 source identifier',
+        'gaia_id': 'Gaia DR4 source identifier',
         'alias': 'Custom target alias (if provided)',
         'display_name': 'Alias if available, otherwise gaia_id',
     }

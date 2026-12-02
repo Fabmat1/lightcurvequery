@@ -1,9 +1,9 @@
 # lightcurvequery
 
-*A one–stop Python toolkit to download, clean, and analyse time-series photometry for any Gaia DR3 source.*
+*A one–stop Python toolkit to download, clean, and analyse time-series photometry for any Gaia DR4 source.*
 
 lightcurvequery talks to the public archives of  
-• TESS (MAST) • ZTF • ATLAS • Gaia DR3 epoch photometry
+• TESS (MAST) • ZTF • ATLAS • Gaia DR4 epoch photometry
 as well as accessing BlackGEM data if you are authorized to do so, combines the light-curves, measures the period through a multiplied Lomb–Scargle periodogram, and produces publication-ready plots – all from a single command.
 
 ---
@@ -49,7 +49,7 @@ For access to ZTF and ATLAS first create an IRSA and ATLAS account.
 Some usage examples:
 
 ```bash
-# Fetch everything that is publicly available for Gaia DR3 XXXXXXXXXXXXXXXXXXX
+# Fetch everything that is publicly available for Gaia DR4 XXXXXXXXXXXXXXXXXXX
 lightcurvequery XXXXXXXXXXXXXXXXXXX
 
 # Same, but provide coordinates (deg) instead of an ID
@@ -68,7 +68,7 @@ Run `lightcurvequery -h` for a full help text.
 While the program runs you will see
 
 ```
-Surveying lightcurves for Gaia DR3 XXXXXXXXXXXXXXXXXXX
+Surveying lightcurves for Gaia DR4 XXXXXXXXXXXXXXXXXXX
 ┏━━━━━━┳━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━━━━━┓
 ┃ TESS ┃ ZTF ┃ ATLAS ┃ Gaia ┃ BlackGEM ┃
 ┡━━━━━━╇━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━━━━━┩

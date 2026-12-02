@@ -144,7 +144,7 @@ def process_lightcurves(
 
     def make_table():
         tbl = Table(
-            title=f"Surveying lightcurves for Gaia DR3 {gaia_id}",
+            title=f"Surveying lightcurves for Gaia DR4 {gaia_id}",
             box=box.ROUNDED, show_header=False, show_lines=True, padding=(0, 1)
         )
         for name in surveys:

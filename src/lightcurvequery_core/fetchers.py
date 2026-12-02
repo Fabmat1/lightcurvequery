@@ -37,7 +37,7 @@ from .utils import (
     patch_lightkurve_stdout,
     MAST_DOWNLOAD_LOCK,
 )
-from .resolve import resolve_gaia_coord
+from .resolve import GAIA_RELEASE, gaia_archive_get, resolve_gaia_coord
 from .terminal_style import *
 
 # Has to run before the first fetcher thread starts: lightkurve would otherwise
@@ -116,8 +116,8 @@ def get_tic(gaia_id: int) -> str:
     except Exception as e:
         return f"Error during query: {str(e)}"
 
-    # TIC-8 stores the Gaia *DR2* source_id, so a DR3 id whose source was split
-    # or merged between the two releases matches nothing above.  Fall back to
+    # TIC-8 stores the Gaia *DR2* source_id, so a DR4 id whose source was split,
+    # merged or renumbered since DR2 matches nothing above.  Fall back to
     # the closest TIC entry at the star's position.
     try:
         coord = resolve_gaia_coord(gaia_id, instrument="TESS")
@@ -652,91 +652,80 @@ def gettesslc(gaia_id):
         return False
 
 
+GAIA_DATALINK = "https://gea.esac.esa.int/data-server/data"
+
+# DR4 epoch photometry column -> output band; one row per transit, BP/RP
+# columns empty on transits without a usable BP/RP measurement
+_GAIA_EPOCH_BANDS = (
+    ("G", "g_obs_time", "g_flux", "g_flux_error"),
+    ("BP", "bp_obs_time", "bp_flux", "bp_flux_error"),
+    ("RP", "rp_obs_time", "rp_flux", "rp_flux_error"),
+)
+
+
+def _write_empty_gaia_lc(gaia_id):
+    empty_df = pd.DataFrame(columns=['MJD', 'Flux', 'Flux_error', 'Filter'])
+    empty_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
+
+
 def getgaialc(gaia_id):
-    photquery = Vizier(
-        columns=["Source", "TimeG", "TimeBP", "TimeRP", "FG", "FBP", "FRP", "e_FG", "e_FBP", "e_FRP", "noisyFlag"]
-    ).query_region(
-        resolve_gaia_coord(gaia_id, instrument="GAIA"),
-        radius=5 * u.arcsec,
-        catalog='I/355/epphot'  # I/355/epphot is the designation for the Gaia photometric catalogue on Vizier
+    """Gaia DR4 epoch photometry from the ESA archive DataLink service.
+
+    Output columns (no header): time, flux, flux error, band (G/BP/RP).  The
+    time is barycentric TCB in days relative to JD 2455197.5, i.e. the same
+    "BJD(TCB) - 2455197.5" scale the old VizieR I/355/epphot (DR3) file had,
+    so readers of gaia_lc.txt need no change.  Fluxes are in e-/s.
+    """
+    os.makedirs(f"lightcurves/{gaia_id}", exist_ok=True)
+
+    resp = gaia_archive_get(
+        GAIA_DATALINK,
+        {
+            "RETRIEVAL_TYPE": "EPOCH_PHOTOMETRY",
+            "ID": f"{GAIA_RELEASE} {int(gaia_id)}",
+            "RELEASE": GAIA_RELEASE,
+            "DATA_STRUCTURE": "DATAMODEL_STANDARD",
+            "FORMAT": "CSV",
+        },
+        timeout=120,
     )
-    
-    # Create directory if it doesn't exist
-    if not os.path.isdir(f"lightcurves/{gaia_id}"):
-        os.makedirs(f"lightcurves/{gaia_id}", exist_ok=True)
-    
-    if len(photquery) != 0:
-        table = photquery[0].to_pandas()
-        
-        # Filter out noisy measurements and select the correct source
-        # table = table[table["noisyFlag"] != 1]
-        table = table[table["Source"] == int(gaia_id)]
-        
-        if len(table) == 0:
-            print_error("No valid Gaia data found after filtering!", gaia_id, "GAIA")
-            # Create empty CSV with proper headers
-            empty_df = pd.DataFrame(columns=['MJD', 'Flux', 'Flux_error', 'Filter'])
-            empty_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
-            return False
-        
-        # Reshape data from wide to long format
-        lc_data = []
-        
-        # Process G band
-        g_mask = ~pd.isna(table["FG"]) & ~pd.isna(table["TimeG"])
-        if g_mask.any():
-            for _, row in table[g_mask].iterrows():
-                lc_data.append({
-                    'MJD': row["TimeG"],
-                    'Flux': row["FG"], 
-                    'Flux_error': row["e_FG"],
-                    'Filter': 'G'
-                })
-        
-        # Process BP band
-        bp_mask = ~pd.isna(table["FBP"]) & ~pd.isna(table["TimeBP"])
-        if bp_mask.any():
-            for _, row in table[bp_mask].iterrows():
-                lc_data.append({
-                    'MJD': row["TimeBP"],
-                    'Flux': row["FBP"],
-                    'Flux_error': row["e_FBP"], 
-                    'Filter': 'BP'
-                })
-        
-        # Process RP band  
-        rp_mask = ~pd.isna(table["FRP"]) & ~pd.isna(table["TimeRP"])
-        if rp_mask.any():
-            for _, row in table[rp_mask].iterrows():
-                lc_data.append({
-                    'MJD': row["TimeRP"],
-                    'Flux': row["FRP"],
-                    'Flux_error': row["e_FRP"],
-                    'Filter': 'RP'
-                })
-        
-        if lc_data:
-            # Convert to DataFrame and sort by MJD
-            lc_df = pd.DataFrame(lc_data)
-            lc_df = lc_df.sort_values('MJD').reset_index(drop=True)
-            
-            # Save as CSV
-            lc_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
-            print_success(f" Saved {len(lc_df)} Gaia photometric measurements", gaia_id, "GAIA")
-            return True
-        else:
-            print_error(f"No valid photometric measurements found!", gaia_id, "GAIA")
-            # Create empty CSV with proper headers
-            empty_df = pd.DataFrame(columns=['MJD', 'Flux', 'Flux_error', 'Filter'])
-            empty_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
-            return False
-            
-    else:
-        print_error(f"No Gaia data found!", gaia_id, "GAIA")
-        # Create empty CSV with proper headers
-        empty_df = pd.DataFrame(columns=['MJD', 'Flux', 'Flux_error', 'Filter'])
-        empty_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
+
+    # an unknown source_id or a source without epoch photometry gives an
+    # empty 200 response
+    if not resp.text.strip():
+        print_error("No Gaia data found!", gaia_id, "GAIA")
+        _write_empty_gaia_lc(gaia_id)
         return False
+
+    table = pd.read_csv(StringIO(resp.text))
+    if "source_id" in table.columns:
+        table = table[table["source_id"] == int(gaia_id)]
+
+    lc_parts = []
+    for band, tcol, fcol, ecol in _GAIA_EPOCH_BANDS:
+        if not {tcol, fcol, ecol} <= set(table.columns):
+            continue
+        sel = table[[tcol, fcol, ecol]].apply(pd.to_numeric, errors="coerce")
+        sel = sel[sel[tcol].notna() & sel[fcol].notna()]
+        if sel.empty:
+            continue
+        lc_parts.append(pd.DataFrame({
+            'MJD': sel[tcol].to_numpy(),
+            'Flux': sel[fcol].to_numpy(),
+            'Flux_error': sel[ecol].to_numpy(),
+            'Filter': band,
+        }))
+
+    if not lc_parts:
+        print_error("No valid photometric measurements found!", gaia_id, "GAIA")
+        _write_empty_gaia_lc(gaia_id)
+        return False
+
+    lc_df = pd.concat(lc_parts, ignore_index=True)
+    lc_df = lc_df.sort_values('MJD', kind="stable").reset_index(drop=True)
+    lc_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
+    print_success(f" Saved {len(lc_df)} Gaia DR4 photometric measurements", gaia_id, "GAIA")
+    return True
 
 
 # the “do nothing” placeholder

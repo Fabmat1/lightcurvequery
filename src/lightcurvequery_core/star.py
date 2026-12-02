@@ -73,4 +73,4 @@ class Star:
 
     def get_display_name(self) -> str:
         """Get display name for titles/output."""
-        return self.alias or "Gaia DR3 {self.gaia_id}"
+        return self.alias or f"Gaia DR4 {self.gaia_id}"

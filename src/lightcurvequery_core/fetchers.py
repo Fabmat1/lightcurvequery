@@ -6,9 +6,12 @@ script, with only one change: the utility helpers are imported relatively
 from __future__ import annotations
 
 # --- keep original imports ---------------------------------------------------
+import gzip
+import io
 import os
 import re
 import time
+import zipfile
 import traceback
 import subprocess
 from io import StringIO
@@ -25,7 +28,6 @@ from astropy.table import Table
 from astropy.time import Time  # noqa: F401 (used in the untouched code)
 from astroquery.exceptions import InvalidQueryError
 from astroquery.mast import Catalogs, Observations, Tesscut
-from astroquery.vizier import Vizier
 from gatspy import periodic                                    # noqa: F401
 from ztfquery import lightcurve
 
@@ -37,7 +39,13 @@ from .utils import (
     patch_lightkurve_stdout,
     MAST_DOWNLOAD_LOCK,
 )
-from .resolve import GAIA_RELEASE, gaia_archive_get, resolve_gaia_coord
+from .resolve import (
+    coord_at_epoch,
+    dr2_source_id,
+    dr3_source_id,
+    resolve_gaia_coord,
+)
+from .services import HTTP_TIMEOUT, ServiceDown, busy_retry_get, guarded, vizier
 from .terminal_style import *
 
 # Has to run before the first fetcher thread starts: lightkurve would otherwise
@@ -87,51 +95,71 @@ def opentessfile(flist):
     crowdsap = np.array(crowdsap)
     return bjd, flux, flux_err, crowdsap
 
-def get_tic(gaia_id: int) -> str:
+def get_tic(gaia_id) -> str:
+    """Return the TIC id of a Gaia DR4 source.
+
+    TIC-8 stores Gaia *DR2* source_ids, so the DR4 id is translated through the
+    archive's neighbourhood tables first.  Lookup order, each step skipped
+    instantly once its service is known to be down:
+
+        1. MAST TIC cone search at the J2000 position; prefer the entry whose
+           GAIA column is our DR2 id, else the nearest one within 3″
+        2. MAST TIC query by DR2 id
+        3. VizieR IV/39/tic82 on the first live mirror
+
+    Returns the TIC id as a string, or a message starting with ``"No TIC"`` or
+    ``"Error"`` (callers check for those).
     """
-    Query the IV/39/tic82 catalog from Vizier using a Gaia ID to retrieve the TIC ID.
+    dr2 = dr2_source_id(gaia_id)
+    errors: list[str] = []
+    answered = False          # did at least one service give a real answer?
 
-    Parameters:
-    - gaia_id (int): The Gaia ID to query.
-
-    Returns:
-    - str: The TIC ID if found, or a message indicating no match was found.
-    """
-    # Define the catalog and the columns to retrieve
-    catalog = "IV/39/tic82"
-    columns = ["GAIA", "TIC"]
-
-    # Initialize Vizier with a row limit and column selection
-    Vizier.ROW_LIMIT = -1  # No row limit
-    Vizier.columns = columns
-
-    # Perform the query
+    # 1) MAST cone search ------------------------------------------------
     try:
-        result = Vizier.query_constraints(catalog=catalog, GAIA=str(gaia_id))
-        if result:
-            # Extract the TIC ID from the first table's results
-            tic_table: Table = result[0]
-            tic_id = tic_table["TIC"][0]  # Assume first match is sufficient
-            return str(tic_id)
-    except Exception as e:
-        return f"Error during query: {str(e)}"
-
-    # TIC-8 stores the Gaia *DR2* source_id, so a DR4 id whose source was split,
-    # merged or renumbered since DR2 matches nothing above.  Fall back to
-    # the closest TIC entry at the star's position.
-    try:
-        coord = resolve_gaia_coord(gaia_id, instrument="TESS")
-        nearby = Catalogs.query_region(coord, radius=3 * u.arcsec, catalog="TIC")
+        coord = coord_at_epoch(gaia_id, 2000.0, instrument="TESS")
+        nearby = guarded("mast", Catalogs.query_region, coord,
+                         radius=5 * u.arcsec, catalog="TIC")
+        answered = True
         if len(nearby) > 0:
+            if dr2 is not None and "GAIA" in nearby.colnames:
+                hits = [i for i, g in enumerate(nearby["GAIA"])
+                        if str(g).strip() == dr2]
+                if hits:
+                    return str(nearby["ID"][hits[0]])
             nearby.sort("dstArcSec")
-            tic_id = str(nearby["ID"][0])
-            print_warning(
-                f"No Gaia cross-match in TIC-8; using nearest TIC {tic_id} "
-                f"at {float(nearby['dstArcSec'][0]):.2f}\".", gaia_id, "TESS")
-            return tic_id
-    except Exception as e:
-        return f"Error during query: {str(e)}"
+            if float(nearby["dstArcSec"][0]) <= 3.0:
+                tic_id = str(nearby["ID"][0])
+                print_warning(
+                    f"No Gaia cross-match in TIC-8; using nearest TIC {tic_id} "
+                    f"at {float(nearby['dstArcSec'][0]):.2f}\".", gaia_id, "TESS")
+                return tic_id
+    except Exception as e:                                      # noqa: BLE001
+        errors.append(f"MAST cone: {type(e).__name__}: {e}")
 
+    # 2) MAST by Gaia DR2 id ---------------------------------------------
+    if dr2 is not None:
+        try:
+            res = guarded("mast", Catalogs.query_criteria, catalog="TIC", GAIA=dr2)
+            answered = True
+            if len(res) > 0:
+                return str(res["ID"][0])
+        except Exception as e:                                  # noqa: BLE001
+            errors.append(f"MAST by GAIA: {type(e).__name__}: {e}")
+
+        # 3) VizieR (any live mirror) ------------------------------------
+        viz = vizier(columns=["GAIA", "TIC"], row_limit=5)
+        if viz is not None:
+            try:
+                res = guarded("vizier", viz.query_constraints,
+                              catalog="IV/39/tic82", GAIA=dr2)
+                answered = True
+                if res and len(res[0]) > 0:
+                    return str(res[0]["TIC"][0])
+            except Exception as e:                              # noqa: BLE001
+                errors.append(f"VizieR: {type(e).__name__}: {e}")
+
+    if errors and not answered:
+        return "Error during query: " + "; ".join(errors)
     return "No TIC found for Gaia ID: {}".format(gaia_id)
 
 
@@ -156,7 +184,7 @@ def getztflc(gaia_id, *, inner_arcsec: float = 5.0, outer_arcsec: float = 20.0,
             return False
     except KeyError as e:
         #print(lcq.data)
-        print_error(f"Exception while calling getztflc with gid={gid}:\n{traceback.format_exc()}", gaia_id, "ZTF")
+        print_error(f"Exception while calling getztflc with gid={gaia_id}:\n{traceback.format_exc()}", gaia_id, "ZTF")
         return False
 
     
@@ -298,14 +326,14 @@ def getatlaslc(gaia_id):
 
         # 1a) Does the results file still exist?
         with requests.Session() as s:
-            head = s.head(result_url, headers=headers)
+            head = s.head(result_url, headers=headers, timeout=HTTP_TIMEOUT)
         if head.status_code == 200:
             print_info(f"Result already on server – downloading", gaia_id, "ATLAS")
             # go straight to the download step further below
         else:
             # 1b) Results file is gone – check if the queue entry still exists
             with requests.Session() as s:
-                r = s.get(task_url, headers=headers)
+                r = s.get(task_url, headers=headers, timeout=HTTP_TIMEOUT)
 
             if r.status_code == 404:
                 print_info(f"Cached task vanished on server – "
@@ -329,7 +357,8 @@ def getatlaslc(gaia_id):
                               data=dict(ra=coord.ra.deg,
                                         dec=coord.dec.deg,
                                         mjd_min=0,
-                                        use_reduced=True))
+                                        use_reduced=True),
+                              timeout=HTTP_TIMEOUT)
 
             if resp.status_code == 201:
                 task_url = resp.json()["url"]
@@ -362,7 +391,7 @@ def getatlaslc(gaia_id):
                 return False
 
             with requests.Session() as s:
-                r = s.get(task_url, headers=headers)
+                r = s.get(task_url, headers=headers, timeout=HTTP_TIMEOUT)
 
             if r.status_code != 200:
                 print_error(f"ERROR {r.status_code}\n{r.text}", gaia_id, "ATLAS")
@@ -385,7 +414,8 @@ def getatlaslc(gaia_id):
     # ---------------------------------------------------------------------
     # 4) ——— Download the result text and write atlas_lc.txt ————————
     with requests.Session() as s:
-        textdata = s.get(result_url, headers=headers).text
+        textdata = s.get(result_url, headers=headers,
+                         timeout=(5, 300)).text
 
     df = pd.read_csv(StringIO(textdata.replace("###", "")), sep=r"\s+")
 
@@ -652,80 +682,252 @@ def gettesslc(gaia_id):
         return False
 
 
-GAIA_DATALINK = "https://gea.esac.esa.int/data-server/data"
-
-# DR4 epoch photometry column -> output band; one row per transit, BP/RP
-# columns empty on transits without a usable BP/RP measurement
-_GAIA_EPOCH_BANDS = (
-    ("G", "g_obs_time", "g_flux", "g_flux_error"),
-    ("BP", "bp_obs_time", "bp_flux", "bp_flux_error"),
-    ("RP", "rp_obs_time", "rp_flux", "rp_flux_error"),
-)
+# ---------------------------------------------------------------------------
+#                          Gaia epoch photometry
+# ---------------------------------------------------------------------------
+GAIA_DATALINK_URL = "https://gea.esac.esa.int/data-server/data"
+GAIA_TIME_OFFSET = 2455197.5           # Gaia epoch times are BJD(TCB) - this
+GAIA_DATALINK_TIMEOUT = (5, 180)       # products can take minutes after DR4
+_GAIA_BANDS = ("G", "BP", "RP")
 
 
-def _write_empty_gaia_lc(gaia_id):
-    empty_df = pd.DataFrame(columns=['MJD', 'Flux', 'Flux_error', 'Filter'])
-    empty_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
+class _NoData(Exception):
+    """The service answered, but has no epoch photometry for this source."""
+
+
+def _unpack_payload(content: bytes) -> bytes:
+    """DataLink products may come gzip'ed or zipped – return the raw table."""
+    if content[:2] == b"\x1f\x8b":
+        return gzip.decompress(content)
+    if content[:4] == b"PK\x03\x04":
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            names = [n for n in zf.namelist() if not n.endswith("/")]
+            if not names:
+                raise _NoData("empty archive")
+            return _unpack_payload(zf.read(names[0]))
+    return content
+
+
+def _datalink_epoch_photometry(source_id: str, release: str) -> Table:
+    """Fetch one source's epoch photometry from the Gaia archive DataLink."""
+    base = {
+        "RETRIEVAL_TYPE": "EPOCH_PHOTOMETRY",
+        "ID": f"Gaia {release} {source_id}",
+        "RELEASE": f"Gaia {release}",
+        "FORMAT": "VOTABLE",
+    }
+
+    def get(params):
+        # brief retries: the archive drops connections / answers 429 under load
+        return busy_retry_get(GAIA_DATALINK_URL, params,
+                              timeout=GAIA_DATALINK_TIMEOUT, attempts=2, wait=3)
+
+    def fetch():
+        # current server: DATAMODEL_STANDARD; fall back to no DATA_STRUCTURE
+        # only if that value is rejected (network errors propagate at once)
+        r = get({**base, "DATA_STRUCTURE": "DATAMODEL_STANDARD"})
+        if r.status_code == 400:
+            r = get(base)
+        if r.status_code in (204, 404):
+            raise _NoData(f"HTTP {r.status_code}")
+        if r.status_code == 400:
+            raise _NoData(f"server rejected the request: {r.text[:200]}")
+        r.raise_for_status()
+        return r.content
+
+    content = guarded("gaia_datalink", fetch)
+    if not content:
+        raise _NoData("empty response")
+    raw = _unpack_payload(content)
+    if not raw.lstrip()[:200].upper().startswith((b"<?XML", b"<VOTABLE")):
+        raise _NoData(raw[:200].decode("utf-8", "replace").strip() or "no table")
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")         # VOTable unit/UCD chatter
+        tbl = Table.read(io.BytesIO(raw), format="votable")
+    if len(tbl) == 0:
+        raise _NoData("empty table")
+    return tbl
+
+
+def _flatten(col, dtype, fill) -> np.ndarray:
+    """Column → flat array; copes with variable-length array cells."""
+    a = np.ma.asarray(col)
+    if a.dtype == object:
+        parts = [np.ma.filled(np.ma.asarray(x).astype(dtype), fill).ravel()
+                 for x in a]
+        return np.concatenate(parts) if parts else np.array([], dtype=dtype)
+    return np.ma.filled(a.astype(dtype), fill).ravel()
+
+
+def _as_float(col) -> np.ndarray:
+    return _flatten(col, float, np.nan)
+
+
+def _as_bool(col) -> np.ndarray:
+    return _flatten(col, bool, False)
+
+
+def _to_gaia_time(t: np.ndarray, unit=None) -> np.ndarray:
+    """Bring any time convention to BJD - 2455197.5 (what plotting expects)."""
+    finite = t[np.isfinite(t)]
+    if finite.size == 0:
+        return t
+    med = float(np.median(finite))
+    if med > 2.0e6:                     # full (B)JD
+        return t - GAIA_TIME_OFFSET
+    if med > 3.0e4:                     # (B)MJD
+        return t + 2400000.5 - GAIA_TIME_OFFSET
+    return t                            # already Gaia time
+
+
+def _normalise_epoch_photometry(tbl: Table, source_id=None) -> pd.DataFrame:
+    """Turn a DataLink/VizieR epoch-photometry table into time/flux/err/band.
+
+    Understands the DR4 DATAMODEL_STANDARD layout (one row per transit with
+    ``g_obs_time``/``g_flux``/``g_flux_error`` and the BP/RP equivalents, empty
+    where a band has no measurement), the IVOA long layout (a ``band`` column),
+    per-source array columns, and VizieR I/355/epphot (``TimeG``/``FG``/…).
+    """
+    cols = {c.lower(): c for c in tbl.colnames}
+
+    def col(*names):
+        for n in names:
+            if n in cols:
+                return tbl[cols[n]]
+        return None
+
+    if source_id is not None and "source_id" in cols:
+        sel = np.asarray(tbl[cols["source_id"]]).astype(str) == str(source_id)
+        if sel.any():
+            tbl = tbl[sel]
+
+    frames: list[pd.DataFrame] = []
+
+    # ---- long format ---------------------------------------------------
+    band = col("band")
+    if band is not None and col("time", "obs_time") is not None and col("flux") is not None:
+        t = _as_float(col("time", "obs_time"))
+        f = _as_float(col("flux"))
+        e = col("flux_error", "flux_err", "e_flux")
+        e = _as_float(e) if e is not None else np.full_like(f, np.nan)
+        keep = np.ones(len(t), dtype=bool)
+        for flag in ("rejected_by_photometry", "rejected_by_variability"):
+            c = col(flag)
+            if c is not None:
+                keep &= ~_as_bool(c)
+        bands = np.array([b.decode() if isinstance(b, bytes) else str(b)
+                          for b in np.ma.filled(np.asarray(band).astype(str), "")])
+        bands = np.char.upper(np.char.strip(bands))
+        frames.append(pd.DataFrame({"time": t, "flux": f, "flux_error": e,
+                                    "band": bands})[keep])
+
+    # ---- wide / Gaia data-model format ---------------------------------
+    else:
+        for b in _GAIA_BANDS:
+            p = b.lower()
+            tc = col(f"{p}_transit_time", f"{p}_obs_time", f"{p}_time",
+                     f"time{p}")
+            fc = col(f"{p}_transit_flux", f"{p}_flux", f"f{p}")
+            if tc is None or fc is None:
+                continue
+            ec = col(f"{p}_transit_flux_error", f"{p}_flux_error",
+                     f"{p}_transit_flux_err", f"e_f{p}")
+            t, f = _as_float(tc), _as_float(fc)
+            e = _as_float(ec) if ec is not None else np.full_like(f, np.nan)
+            keep = np.ones(len(t), dtype=bool)
+            for flag in (f"variability_flag_{p}_reject",
+                         f"photometry_flag_{p}_reject"):
+                c = col(flag)
+                if c is not None and _as_bool(c).size == keep.size:
+                    keep &= ~_as_bool(c)
+            frames.append(pd.DataFrame({"time": t, "flux": f, "flux_error": e,
+                                        "band": b})[keep])
+
+    if not frames:
+        raise ValueError("Unrecognised Gaia epoch photometry layout; columns: "
+                         + ", ".join(tbl.colnames))
+
+    df = pd.concat(frames, ignore_index=True)
+    df["time"] = _to_gaia_time(df["time"].to_numpy(dtype=float))
+    df = df[np.isfinite(df["time"]) & np.isfinite(df["flux"])]
+    return df.sort_values("time").reset_index(drop=True)
+
+
+def _vizier_epoch_photometry(dr3_id: str) -> Table:
+    """Gaia DR3 epoch photometry from VizieR I/355/epphot (any live mirror)."""
+    viz = vizier(columns=["Source", "TimeG", "TimeBP", "TimeRP", "FG", "FBP",
+                          "FRP", "e_FG", "e_FBP", "e_FRP", "noisyFlag"],
+                 row_limit=-1, timeout=60)
+    if viz is None:
+        raise ServiceDown("no VizieR mirror reachable")
+    res = guarded("vizier", viz.query_constraints,
+                  catalog="I/355/epphot", Source=str(int(dr3_id)))
+    if not res or len(res[0]) == 0:
+        raise _NoData("no rows")
+    return res[0]
+
+
+def _save_gaia_lc(gaia_id, df: pd.DataFrame | None) -> None:
+    os.makedirs(f"lightcurves/{gaia_id}", exist_ok=True)
+    if df is None:
+        df = pd.DataFrame(columns=["time", "flux", "flux_error", "band"])
+    df[["time", "flux", "flux_error", "band"]].to_csv(
+        f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
 
 
 def getgaialc(gaia_id):
-    """Gaia DR4 epoch photometry from the ESA archive DataLink service.
+    """Gaia epoch photometry: DR4 DataLink → DR3 DataLink → VizieR (DR3)."""
+    print_info("Getting Gaia epoch photometry…", gaia_id, "GAIA")
 
-    Output columns (no header): time, flux, flux error, band (G/BP/RP).  The
-    time is barycentric TCB in days relative to JD 2455197.5, i.e. the same
-    "BJD(TCB) - 2455197.5" scale the old VizieR I/355/epphot (DR3) file had,
-    so readers of gaia_lc.txt need no change.  Fluxes are in e-/s.
-    """
-    os.makedirs(f"lightcurves/{gaia_id}", exist_ok=True)
+    def dr3():
+        return dr3_source_id(gaia_id)
 
-    resp = gaia_archive_get(
-        GAIA_DATALINK,
-        {
-            "RETRIEVAL_TYPE": "EPOCH_PHOTOMETRY",
-            "ID": f"{GAIA_RELEASE} {int(gaia_id)}",
-            "RELEASE": GAIA_RELEASE,
-            "DATA_STRUCTURE": "DATAMODEL_STANDARD",
-            "FORMAT": "CSV",
-        },
-        timeout=120,
+    attempts = (
+        ("Gaia DR4 archive", lambda: (_datalink_epoch_photometry(gaia_id, "DR4"), gaia_id)),
+        ("Gaia DR3 archive", lambda: (_datalink_epoch_photometry(dr3(), "DR3"), dr3())),
+        ("VizieR I/355/epphot (DR3)", lambda: (_vizier_epoch_photometry(dr3()), dr3())),
     )
 
-    # an unknown source_id or a source without epoch photometry gives an
-    # empty 200 response
-    if not resp.text.strip():
-        print_error("No Gaia data found!", gaia_id, "GAIA")
-        _write_empty_gaia_lc(gaia_id)
-        return False
-
-    table = pd.read_csv(StringIO(resp.text))
-    if "source_id" in table.columns:
-        table = table[table["source_id"] == int(gaia_id)]
-
-    lc_parts = []
-    for band, tcol, fcol, ecol in _GAIA_EPOCH_BANDS:
-        if not {tcol, fcol, ecol} <= set(table.columns):
+    failures: list[str] = []
+    outage = False            # did any source fail for reasons other than "no data"?
+    for i, (name, attempt) in enumerate(attempts):
+        try:
+            tbl, sid = attempt()
+            df = _normalise_epoch_photometry(tbl, sid)
+            if len(df) == 0:
+                raise _NoData("no valid measurements")
+        except _NoData as exc:
+            failures.append(f"{name}: no data ({exc})")
             continue
-        sel = table[[tcol, fcol, ecol]].apply(pd.to_numeric, errors="coerce")
-        sel = sel[sel[tcol].notna() & sel[fcol].notna()]
-        if sel.empty:
+        except ServiceDown as exc:
+            outage = True
+            failures.append(f"{name}: {exc}")
             continue
-        lc_parts.append(pd.DataFrame({
-            'MJD': sel[tcol].to_numpy(),
-            'Flux': sel[fcol].to_numpy(),
-            'Flux_error': sel[ecol].to_numpy(),
-            'Filter': band,
-        }))
+        except Exception as exc:                                # noqa: BLE001
+            outage = True
+            failures.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
 
-    if not lc_parts:
-        print_error("No valid photometric measurements found!", gaia_id, "GAIA")
-        _write_empty_gaia_lc(gaia_id)
-        return False
+        if i:
+            print_warning(f"Using DR3 epoch photometry from {name} "
+                          f"({'; '.join(failures)}).", gaia_id, "GAIA")
+        _save_gaia_lc(gaia_id, df)
+        counts = ", ".join(f"{b}: {n}" for b, n in df["band"].value_counts().items())
+        print_success(f"Saved {len(df)} Gaia epoch measurements ({counts})",
+                      gaia_id, "GAIA")
+        return True
 
-    lc_df = pd.concat(lc_parts, ignore_index=True)
-    lc_df = lc_df.sort_values('MJD', kind="stable").reset_index(drop=True)
-    lc_df.to_csv(f"lightcurves/{gaia_id}/gaia_lc.txt", index=False, header=False)
-    print_success(f" Saved {len(lc_df)} Gaia DR4 photometric measurements", gaia_id, "GAIA")
-    return True
+    print_error("No Gaia epoch photometry found!\n  " + "\n  ".join(failures),
+                gaia_id, "GAIA")
+    if outage:
+        # do not cache an outage as "no data" – the next run should retry
+        stale = f"lightcurves/{gaia_id}/gaia_lc.txt"
+        if os.path.isfile(stale) and os.path.getsize(stale) == 0:
+            os.remove(stale)
+    else:
+        _save_gaia_lc(gaia_id, None)
+    return False
 
 
 # the “do nothing” placeholder

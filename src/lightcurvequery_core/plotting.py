@@ -48,9 +48,10 @@ def _load_single_band(
     normalized: bool,
     fold: bool = True,
 ):
-    x = lc[0].to_numpy()
-    y = lc[1].to_numpy()
-    yerr = lc[2].to_numpy()
+    # copies: pandas >= 3 hands out read-only views and we modify in place
+    x = lc[0].to_numpy(dtype=float, copy=True)
+    y = lc[1].to_numpy(dtype=float, copy=True)
+    yerr = lc[2].to_numpy(dtype=float, copy=True)
 
     # convert TESS time stamps
     if telescope.upper() == "TESS":
@@ -102,7 +103,7 @@ def _load_multi_band(
 ):
     """Load multi-band data, filtering out bands with fewer than min_points."""
     out_x, out_y, out_e, bands = [], [], [], []
-    base_x = lc[0].to_numpy()
+    base_x = lc[0].to_numpy(dtype=float, copy=True)
     
     if telescope.upper() == "GAIA" and lc[0].mean() < 25000: # Prevent applying base conversion more than once (Gaia timestamps are never > 4000 or so)
         base_x += 2455197.5

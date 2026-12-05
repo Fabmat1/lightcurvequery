@@ -27,37 +27,6 @@ from .title_manager import TitleTemplate
 if TYPE_CHECKING:
     from astropy.coordinates import SkyCoord
 
-def import_with_timeout(timeout=2):
-    """Import Gaia with a timeout."""
-    result = {'module': None, 'success': False}
-    
-    def import_gaia():
-        try:
-            from astroquery.gaia import Gaia
-            result['module'] = Gaia
-            result['success'] = True
-        except Exception:
-            pass
-    
-    thread = threading.Thread(target=import_gaia, daemon=True)
-    thread.start()
-    thread.join(timeout=timeout)
-    
-    return result['module'] if result['success'] else None
-
-_GAIA_UNSET = object()
-_gaia = _GAIA_UNSET
-
-def get_gaia():
-    """Return astroquery's Gaia module (imported on first use), or None."""
-    global _gaia
-    if _gaia is _GAIA_UNSET:
-        _gaia = import_with_timeout(timeout=2)
-        if _gaia is None:
-            print_warning("Astroquery's gaia module timed out (not an issue of lightcurvequery) – "
-                          "falling back to direct Gaia archive TAP queries.")
-    return _gaia
-
 # ────────────────────────────────────────────────────────────────────
 def parse_arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -80,6 +49,7 @@ ALIAS & TITLE CUSTOMIZATION:
 
 EXAMPLE USAGE:
     # Fetch everything that is publicly available for Gaia DR4 XXXXXXXXXXXXXXXXXXX
+    # (Gaia DR3 ids that changed in DR4 are mapped to their DR4 counterpart)
     lightcurvequery XXXXXXXXXXXXXXXXXXX
 
     # Same, but provide coordinates (deg) instead of an ID
@@ -244,40 +214,34 @@ def load_gaia_ids_from_file(path) -> List[Tuple[str, Optional[str]]]:
 
 
 def query_gaia_by_coordinates(coord: SkyCoord) -> str:
-    from astropy import units as u
-    from .resolve import GAIA_SOURCE_TABLE, resolve_source_id
+    """Nearest Gaia DR4 source within 5″ (direct archive TAP query)."""
+    from .resolve import resolve_source_id
 
-    Gaia = get_gaia()
-    if Gaia is not None:
-        try:
-            # astroquery still defaults to gaiadr3.gaia_source
-            job = Gaia.cone_search_async(coord, radius=5*u.arcsec,
-                                         table_name=GAIA_SOURCE_TABLE)
-            res = job.get_results()
-        except Exception as exc:                               # noqa: BLE001
-            print_warning(f"astroquery Gaia cone search failed ({exc}) - "
-                          "retrying via the Gaia archive TAP endpoint.")
-        else:
-            if len(res) == 0:
-                print_error("No Gaia source within 5\".")
-                sys.exit(1)
-            col = "source_id" if "source_id" in res.colnames else "SOURCE_ID"
-            return str(res[0][col])
-
-    # astroquery.gaia unavailable or failed: talk to the archive's TAP endpoint directly
     try:
         gid = resolve_source_id(coord, radius_arcsec=5.0)
     except Exception as exc:                                   # noqa: BLE001
         print_error(f"Gaia archive query failed: {exc}")
         sys.exit(1)
     if gid is None:
-        print_error("No Gaia source within 5\".")
+        print_error("No Gaia DR4 source within 5\".")
         sys.exit(1)
     return gid
 
 
 def resolve_targets(args) -> List[Tuple[str, Optional[SkyCoord], Optional[str]]]:
-    """Resolve targets to (gaia_id, coord, alias) tuples."""
+    """Resolve targets to (Gaia DR4 id, coord, alias) tuples."""
+    targets = _collect_targets(args)
+    if not targets:
+        return targets
+    # Gaia DR3 ids that changed in DR4 are mapped to their DR4 counterpart, so
+    # every survey, folder and title uses the DR4 id.
+    from .resolve import canonical_source_id
+    return [(canonical_source_id(gid), coord, alias)
+            for gid, coord, alias in targets]
+
+
+def _collect_targets(args) -> List[Tuple[str, Optional[SkyCoord], Optional[str]]]:
+    """Targets as given on the command line / in files (ids not yet checked)."""
     from astropy import units as u
     from astropy.coordinates import SkyCoord
 
@@ -373,7 +337,7 @@ def main():
     from .process import process_lightcurves
     from .crowding import fetch_crowding_data
 
-    check_for_update(current_version="0.2.2", repo="Fabmat1/lightcurvequery")
+    check_for_update(current_version="0.3.0", repo="Fabmat1/lightcurvequery")
 
     targets = resolve_targets(args)
     enable_plotting = not args.no_plot

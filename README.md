@@ -11,6 +11,9 @@ as well as accessing BlackGEM data if you are authorized to do so, combines the 
 ## Key features
 * End-to-end pipeline: fetch → quality cut → pre-whiten aliases → period search → plotting.
 * Supports Gaia IDs, equatorial coordinates, or plain text lists.
+* Gaia DR4 throughout. Old Gaia DR3 ids that changed in DR4 are mapped automatically
+  (via `gaiadr4.dr3_neighbourhood`, with a warning); outputs use the DR4 id.
+* Works without CDS/VizieR: see [Data sources & fallbacks](#data-sources--fallbacks).
 * Fully scriptable **command line interface**
 * Highly customisable: skip individual surveys, tweak binning, whitening, sample grid, ZTF radius, …
 * Generates three kinds of output ready for inspection or further processing:
@@ -103,6 +106,31 @@ star.periodograms       # dict of [power, period] arrays
 star.period             # measured period (or None)
 star.metadata["TESS_CROWD"]   # average CROWDSAP crowding metric (if available)
 ```
+
+## Data sources & fallbacks
+
+Every lookup tries the most authoritative service first and falls back quickly. A
+service that fails with a network error once is skipped for the rest of the run.
+
+| What | Order |
+|---|---|
+| Coordinates | Gaia archive TAP (DR4) → Gaia archive TAP (DR3) → VizieR `I/355/gaiadr3` → CDS/Sesame |
+| TIC id | MAST TIC cone search (J2000 position, matched on the Gaia DR2 id) → MAST TIC by DR2 id → VizieR `IV/39/tic82` |
+| Gaia epoch photometry | Gaia archive DataLink (DR4) → DataLink (DR3) → VizieR `I/355/epphot` (DR3) |
+| TIC contamination ratio | MAST TIC → VizieR `IV/39/tic82` |
+
+VizieR queries use the first mirror that answers (`vizier.cds.unistra.fr`, then
+`vizier.cfa.harvard.edu`). A warning is printed whenever DR3 data stands in for DR4.
+
+To test the fallbacks, mark services as unavailable up front:
+
+```bash
+LCQ_DISABLE_SERVICES=vizier,sesame lightcurvequery XXXXXXXXXXXXXXXXXXX
+```
+
+Service names: `gaia_tap`, `gaia_datalink`, `mast`, `vizier`, `sesame`.
+
+---
 
 ### Utility scripts
 

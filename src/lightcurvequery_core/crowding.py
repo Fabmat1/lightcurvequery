@@ -341,22 +341,45 @@ def fetch_tess_preview(gaia_id, coord, outdir) -> bool:
 
 
 def _tic_contratio(gaia_id) -> Optional[float]:
-    """Return TIC v8 contratio (contaminant flux / target flux) or None."""
-    try:
-        from astroquery.vizier import Vizier
-        from .fetchers import get_tic
-        tic = get_tic(gaia_id)
-        if "No TIC" in str(tic) or "Error" in str(tic):
+    """Return TIC v8 contratio (contaminant flux / target flux) or None.
+
+    Asks MAST's TIC first; VizieR IV/39/tic82 (any live mirror) is only a
+    fallback, since CDS is frequently unreachable.
+    """
+    from .fetchers import get_tic
+    from .services import guarded, vizier
+
+    tic = get_tic(gaia_id)
+    if "No TIC" in str(tic) or "Error" in str(tic):
+        return None
+
+    def _valid(val) -> Optional[float]:
+        try:
+            val = float(val)
+        except (TypeError, ValueError):
             return None
-        v = Vizier(columns=["TIC", "Cont"])
-        v.ROW_LIMIT = -1
-        res = v.query_constraints(catalog="IV/39/tic82", TIC=str(tic))
+        return val if np.isfinite(val) and val >= 0 else None
+
+    try:
+        from astroquery.mast import Catalogs
+        res = guarded("mast", Catalogs.query_criteria, catalog="TIC", ID=str(tic))
+        if len(res) > 0 and "contratio" in res.colnames:
+            val = _valid(np.ma.filled(np.ma.asarray(res["contratio"], dtype=float),
+                                      np.nan)[0])
+            if val is not None:
+                return val
+    except Exception:
+        pass
+
+    try:
+        v = vizier(columns=["TIC", "Cont"], row_limit=5)
+        if v is None:
+            return None
+        res = guarded("vizier", v.query_constraints,
+                      catalog="IV/39/tic82", TIC=str(tic))
         if not res or len(res[0]) == 0:
             return None
-        contratio = float(res[0]["Cont"][0])
-        if not np.isfinite(contratio) or contratio < 0:
-            return None
-        return contratio
+        return _valid(res[0]["Cont"][0])
     except Exception:
         return None
 
@@ -453,7 +476,7 @@ def fetch_ztf_preview(gaia_id, coord, outdir,
             "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/ref"
             f"?POS={ra},{dec}&ct=csv"
         )
-        r = requests.get(search_url, timeout=60); r.raise_for_status()
+        r = requests.get(search_url, timeout=(5, 60)); r.raise_for_status()
         lines = r.text.strip().splitlines()
         if len(lines) < 2:
             print_warning("No ZTF reference image found",
@@ -473,7 +496,7 @@ def fetch_ztf_preview(gaia_id, coord, outdir,
             f"{prefix}/field{padded}/{filt}/ccd{ccdid:02d}/q{qid}/{fname}"
             f"?center={ra},{dec}&size={size_arcsec}arcsec&gzip=false"
         )
-        imgr = requests.get(url, timeout=120); imgr.raise_for_status()
+        imgr = requests.get(url, timeout=(5, 120)); imgr.raise_for_status()
         data, wcs = None, None
         with fits.open(BytesIO(imgr.content)) as hdul:
             for h in hdul:
@@ -531,7 +554,7 @@ def _ps1_files(ra, dec, filters="yig"):
     meta = requests.get(
         "https://ps1images.stsci.edu/cgi-bin/ps1filenames.py",
         params={"ra": ra, "dec": dec, "filters": filters, "type": "stack"},
-        timeout=30,
+        timeout=(5, 30),
     )
     meta.raise_for_status()
     lines = meta.text.strip().splitlines()
@@ -574,7 +597,7 @@ def fetch_ps1_preview(gaia_id, coord, outdir,
                 f"&red={files[f]}"
             )
             try:
-                rr = requests.get(url, timeout=120); rr.raise_for_status()
+                rr = requests.get(url, timeout=(5, 120)); rr.raise_for_status()
                 with fits.open(BytesIO(rr.content)) as hdul:
                     bands.append(hdul[0].data.astype(float))
                     if wcs is None:

@@ -116,11 +116,15 @@ service that fails with a network error once is skipped for the rest of the run.
 |---|---|
 | Coordinates | Gaia archive TAP (DR4) → Gaia archive TAP (DR3) → VizieR `I/355/gaiadr3` → CDS/Sesame |
 | TIC id | MAST TIC cone search (J2000 position, matched on the Gaia DR2 id) → MAST TIC by DR2 id → VizieR `IV/39/tic82` |
-| Gaia epoch photometry | Gaia archive DataLink (DR4) → DataLink (DR3) → VizieR `I/355/epphot` (DR3) |
+| Gaia epoch photometry | Gaia archive DataLink (DR4) → [DZA](https://gaia.dzastro.de) bulk mirror (DR4, see below) → DataLink (DR3) → VizieR `I/355/epphot` (DR3) |
 | TIC contamination ratio | MAST TIC → VizieR `IV/39/tic82` |
 
 VizieR queries use the first mirror that answers (`vizier.cds.unistra.fr`, then
 `vizier.cfa.harvard.edu`). A warning is printed whenever DR3 data stands in for DR4.
+
+The DZA mirror only offers DR4 epoch photometry as bulk downloads (one 1–16 GB tar of
+Parquet files per sky region). lightcurvequery reads just the Parquet pages that hold
+the requested star via HTTP range requests, about 1 MB per star. This needs `pyarrow`.
 
 To test the fallbacks, mark services as unavailable up front:
 
@@ -128,7 +132,7 @@ To test the fallbacks, mark services as unavailable up front:
 LCQ_DISABLE_SERVICES=vizier,sesame lightcurvequery XXXXXXXXXXXXXXXXXXX
 ```
 
-Service names: `gaia_tap`, `gaia_datalink`, `mast`, `vizier`, `sesame`.
+Service names: `gaia_tap`, `gaia_datalink`, `dza`, `mast`, `vizier`, `sesame`.
 
 ---
 

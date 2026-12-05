@@ -854,6 +854,23 @@ def _normalise_epoch_photometry(tbl: Table, source_id=None) -> pd.DataFrame:
     return df.sort_values("time").reset_index(drop=True)
 
 
+def _dza_epoch_photometry(source_id: str) -> Table:
+    """Gaia DR4 epoch photometry from the DZA bulk mirror (range requests)."""
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError as exc:
+        raise ServiceDown("needs pyarrow (pip install pyarrow)") from exc
+    from . import dza
+
+    try:
+        tbl = guarded("dza", dza.epoch_photometry, source_id)
+    except dza.DzaNoData as exc:
+        raise _NoData(str(exc)) from exc
+    if tbl.num_rows == 0:
+        raise _NoData("no rows")
+    return Table.from_pandas(tbl.to_pandas())
+
+
 def _vizier_epoch_photometry(dr3_id: str) -> Table:
     """Gaia DR3 epoch photometry from VizieR I/355/epphot (any live mirror)."""
     viz = vizier(columns=["Source", "TimeG", "TimeBP", "TimeRP", "FG", "FBP",
@@ -877,21 +894,23 @@ def _save_gaia_lc(gaia_id, df: pd.DataFrame | None) -> None:
 
 
 def getgaialc(gaia_id):
-    """Gaia epoch photometry: DR4 DataLink → DR3 DataLink → VizieR (DR3)."""
+    """Gaia epoch photometry: DR4 DataLink → DZA mirror (DR4) → DR3 DataLink
+    → VizieR (DR3)."""
     print_info("Getting Gaia epoch photometry…", gaia_id, "GAIA")
 
     def dr3():
         return dr3_source_id(gaia_id)
 
-    attempts = (
-        ("Gaia DR4 archive", lambda: (_datalink_epoch_photometry(gaia_id, "DR4"), gaia_id)),
-        ("Gaia DR3 archive", lambda: (_datalink_epoch_photometry(dr3(), "DR3"), dr3())),
-        ("VizieR I/355/epphot (DR3)", lambda: (_vizier_epoch_photometry(dr3()), dr3())),
+    attempts = (   # (name, release, fetch)
+        ("Gaia DR4 archive", "DR4", lambda: (_datalink_epoch_photometry(gaia_id, "DR4"), gaia_id)),
+        ("DZA mirror", "DR4", lambda: (_dza_epoch_photometry(gaia_id), gaia_id)),
+        ("Gaia DR3 archive", "DR3", lambda: (_datalink_epoch_photometry(dr3(), "DR3"), dr3())),
+        ("VizieR I/355/epphot (DR3)", "DR3", lambda: (_vizier_epoch_photometry(dr3()), dr3())),
     )
 
     failures: list[str] = []
     outage = False            # did any source fail for reasons other than "no data"?
-    for i, (name, attempt) in enumerate(attempts):
+    for i, (name, release, attempt) in enumerate(attempts):
         try:
             tbl, sid = attempt()
             df = _normalise_epoch_photometry(tbl, sid)
@@ -910,7 +929,7 @@ def getgaialc(gaia_id):
             continue
 
         if i:
-            print_warning(f"Using DR3 epoch photometry from {name} "
+            print_warning(f"Using {release} epoch photometry from {name} "
                           f"({'; '.join(failures)}).", gaia_id, "GAIA")
         _save_gaia_lc(gaia_id, df)
         counts = ", ".join(f"{b}: {n}" for b, n in df["band"].value_counts().items())

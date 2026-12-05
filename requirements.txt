@@ -11,3 +11,4 @@ requests
 lightkurve
 rich
 reproject
+pyarrow

@@ -337,7 +337,7 @@ def main():
     from .process import process_lightcurves
     from .crowding import fetch_crowding_data
 
-    check_for_update(current_version="0.3.0", repo="Fabmat1/lightcurvequery")
+    check_for_update(current_version="0.3.1", repo="Fabmat1/lightcurvequery")
 
     targets = resolve_targets(args)
     enable_plotting = not args.no_plot

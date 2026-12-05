@@ -14,7 +14,7 @@ This module gives all callers three things:
   mirror that actually answers (CDS itself currently returns 404s).
 
 Service names used throughout the package:
-    gaia_tap, gaia_datalink, mast, vizier, sesame
+    gaia_tap, gaia_datalink, dza, mast, vizier, sesame
 """
 
 from __future__ import annotations

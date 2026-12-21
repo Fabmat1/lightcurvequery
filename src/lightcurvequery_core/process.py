@@ -61,8 +61,6 @@ def process_lightcurves(
 ):
     """
     Fetch data, build a Star instance, compute periodograms, and create plots.
-    Falls back to sequential fetching without Rich table if ~/.ztfquery is missing
-    and ZTF is not skipped (to avoid interfering with interactive login prompts).
     """
     if plot_config is None:
         plot_config = PlotConfig()
@@ -163,27 +161,15 @@ def process_lightcurves(
         return tbl
 
     # ---------------------------------------------------------------- execute
-    ztfquery_path = os.path.expanduser("~/.ztfquery")
-    run_parallel = os.path.exists(ztfquery_path) or skip_ztf
+    with Live(make_table(), refresh_per_second=8) as live:
+        with ThreadPoolExecutor(max_workers=len(surveys)) as pool:
+            for name, (fn, path) in surveys.items():
+                pool.submit(fetch, name, fn, path, gaia_id)
 
-    if run_parallel:
-        # --- parallel mode with Rich table ---
-        with Live(make_table(), refresh_per_second=8) as live:
-            with ThreadPoolExecutor(max_workers=len(surveys)) as pool:
-                for name, (fn, path) in surveys.items():
-                    pool.submit(fetch, name, fn, path, gaia_id)
-
-                while pending:
-                    live.update(make_table())
-                    time.sleep(0.1)
-            live.update(make_table())
-    else:
-        # --- sequential mode without Rich table ---
-        print_info(f"No ~/.ztfquery found and ZTF not skipped — running sequentially.", gaia_id)
-        for name, (fn, path) in surveys.items():
-            print_info(f"Fetching {name}...", gaia_id, name)
-            fetch(name, fn, path, gaia_id)
-            print_info(f"  Done: {status[name]['symbol']}", gaia_id, name)
+            while pending:
+                live.update(make_table())
+                time.sleep(0.1)
+        live.update(make_table())
 
     # ---------------------------------------------------------------- assemble data into Star object
     star = Star(gaia_id)

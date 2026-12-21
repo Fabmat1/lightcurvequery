@@ -5,7 +5,6 @@ pandas
 numpy
 gatspy
 fitsio
-ztfquery
 astroquery
 requests
 lightkurve

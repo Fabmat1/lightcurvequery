@@ -38,8 +38,7 @@ pip install -U pip wheel
 pip install -r requirements.txt 
 ```
 
-For access to ZTF and ATLAS first create an IRSA and ATLAS account.
-- ZTF asks for the IRSA username/password interactively on the first lightcurvequery run
+ZTF needs no account. For access to ATLAS first create an ATLAS account.
 - For ATLAS export your personal API token (add this to your `.bashrc`, `.zshrc` or similar)  
   `export ATLASFORCED_SECRET_KEY="xxxxxxxxxxxxxxxxxxxxxxxxxxxx"`
   ATLAS tokens can also be stored in `~/.atlaskey`
@@ -117,6 +116,7 @@ service that fails with a network error once is skipped for the rest of the run.
 | Coordinates | Gaia archive TAP (DR4) → Gaia archive TAP (DR3) → VizieR `I/355/gaiadr3` → CDS/Sesame |
 | TIC id | MAST TIC cone search (J2000 position, matched on the Gaia DR2 id) → MAST TIC by DR2 id → VizieR `IV/39/tic82` |
 | Gaia epoch photometry | Gaia archive DataLink (DR4) → [DZA](https://gaia.dzastro.de) bulk mirror (DR4, see below) → DataLink (DR3) → VizieR `I/355/epphot` (DR3) |
+| ZTF light curves | [SNAD](https://ztf.snad.space) copy of the latest public ZTF release → IRSA light-curve API (gives up after ~90 s) |
 | TIC contamination ratio | MAST TIC → VizieR `IV/39/tic82` |
 
 VizieR queries use the first mirror that answers (`vizier.cds.unistra.fr`, then
@@ -125,6 +125,10 @@ VizieR queries use the first mirror that answers (`vizier.cds.unistra.fr`, then
 The DZA mirror only offers DR4 epoch photometry as bulk downloads (one 1–16 GB tar of
 Parquet files per sky region). lightcurvequery reads just the Parquet pages that hold
 the requested star via HTTP range requests, about 1 MB per star. This needs `pyarrow`.
+
+ZTF times are the observed MJD at the start of the exposure. SNAD gives heliocentric
+mid-exposure times, which are converted assuming ZTF's standard 30 s exposures: good to
+0.5 s, but the rare longer exposures end up late by (t_exp − 30 s) / 2.
 
 To test the fallbacks, mark services as unavailable up front:
 

@@ -29,7 +29,6 @@ from astropy.time import Time  # noqa: F401 (used in the untouched code)
 from astroquery.exceptions import InvalidQueryError
 from astroquery.mast import Catalogs, Observations, Tesscut
 from gatspy import periodic                                    # noqa: F401
-from ztfquery import lightcurve
 
 from .utils import (
     bcolors,
@@ -47,6 +46,7 @@ from .resolve import (
 )
 from .services import HTTP_TIMEOUT, ServiceDown, busy_retry_get, guarded, vizier
 from .terminal_style import *
+from .ztf import ZtfUnavailable, cone_search as ztf_cone_search
 
 # Has to run before the first fetcher thread starts: lightkurve would otherwise
 # yank sys.stdout out from under the other threads mid-download.
@@ -172,35 +172,25 @@ def getztflc(gaia_id, *, inner_arcsec: float = 5.0, outer_arcsec: float = 20.0,
     coord = resolve_gaia_coord(gaia_id, instrument="ZTF")
     print_info(f"Getting ZTF data (outer radius {outer_arcsec}″)...", gaia_id, "ZTF")
 
-    lcq = lightcurve.LCQuery().from_position(coord.ra.deg, coord.dec.deg, outer_arcsec)
+    def no_data():
+        # remembered in the output file, so only call this on a real answer
+        print_warning(f"No ZTF data available for this star!", gaia_id, "ZTF")
+        ensure_directory_exists(f"lightcurves/{gaia_id}")
+        with open(f"lightcurves/{gaia_id}/ztf_lc.txt", "w") as file:
+            file.write("NaN, NaN, NaN, NaN, NaN, NaN, NaN")
+        return False
 
     try:
-        if str(lcq.data['ra'].mean()).lower() == "nan":
-            print_warning(f"No ZTF data available for this star!", gaia_id)
-            if not os.path.isdir(f"lightcurves/{gaia_id}"):
-                os.mkdir(f"lightcurves/{gaia_id}")
-            with open(f"lightcurves/{gaia_id}/ztf_lc.txt", "w") as file:
-                file.write("NaN, NaN, NaN, NaN, NaN, NaN, NaN")
-            return False
-    except KeyError as e:
-        #print(lcq.data)
-        print_error(f"Exception while calling getztflc with gid={gaia_id}:\n{traceback.format_exc()}", gaia_id, "ZTF")
+        tbl = ztf_cone_search(coord, outer_arcsec, gaia_id)
+    except ZtfUnavailable as exc:
+        print_error(str(exc), gaia_id, "ZTF")
         return False
 
-    
-    tbl = lcq.data[np.isfinite(lcq.data['ra']) & np.isfinite(lcq.data['dec'])]
-    zc = SkyCoord(ra=tbl['ra'], dec=tbl['dec'], unit='deg', frame='icrs')
-
-    # 2) Filter out any bad/missing RA or DEC
-    mask_finite = np.isfinite(tbl['ra']) & np.isfinite(tbl['dec'])
-    if not np.any(mask_finite):
-        print_warning(f"All RA/DEC values are invalid — skipping.", gaia_id, "ZTF")
-        return False
-
-    tbl = tbl[mask_finite]
-    n_removed = len(mask_finite) - np.count_nonzero(mask_finite)
-    if n_removed:
-        print_info(f"Filtered out {n_removed} rows with invalid coordinates", gaia_id, "ZTF")
+    tbl = tbl[np.isfinite(tbl["ra"]) & np.isfinite(tbl["dec"])]
+    if tbl.empty:
+        return no_data()
+    zc = SkyCoord(ra=tbl["ra"].to_numpy(), dec=tbl["dec"].to_numpy(),
+                  unit="deg", frame="icrs")
 
     idx_closest = np.argmin(zc.separation(coord))
     closest_coord = zc[idx_closest]
@@ -213,20 +203,9 @@ def getztflc(gaia_id, *, inner_arcsec: float = 5.0, outer_arcsec: float = 20.0,
     print_info(f"Best match {zc.separation(coord)[idx_closest].arcsec:.2f}″; "
           f"keeping {len(filtered_tbl)} points within {inner_arcsec}″.", gaia_id, "ZTF")
 
-    mask = filtered_tbl["catflags"] == 0
-
-    data = filtered_tbl[mask]
+    data = filtered_tbl                        # bad epochs are already removed
     dates = data["mjd"].to_numpy()
-
-    if len(dates) == 0:
-        print_warning(f"No ZTF data available for this star!", gaia_id, "ZTF")
-        if not os.path.isdir(f"lightcurves/{gaia_id}"):
-            os.mkdir(f"lightcurves/{gaia_id}")
-        with open(f"lightcurves/{gaia_id}/ztf_lc.txt", "w") as file:
-            file.write("NaN, NaN, NaN, NaN, NaN, NaN, NaN")
-        return False
-    else:
-        print_info(f"Got {len(dates)} samples of ZTF data", gaia_id, "ZTF")
+    print_info(f"Got {len(dates)} samples of ZTF data", gaia_id, "ZTF")
     mags = data["mag"].to_numpy()
     mag_err = data["magerr"].to_numpy()
     filters = data["filtercode"].to_numpy()
@@ -245,8 +224,7 @@ def getztflc(gaia_id, *, inner_arcsec: float = 5.0, outer_arcsec: float = 20.0,
         flx_err[mask] /= median_flux
 
     table = pd.DataFrame({"mjd": dates, "flx": flx, "flx_err": flx_err, "filter": filters})
-    if not os.path.isdir(f"lightcurves/{gaia_id}"):
-        os.mkdir(f"lightcurves/{gaia_id}")
+    ensure_directory_exists(f"lightcurves/{gaia_id}")
     table.to_csv(f"lightcurves/{gaia_id}/ztf_lc.txt", index=False, header=False)
     print_success(f"ZTF data saved!", gaia_id, "ZTF")
     return True
